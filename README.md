@@ -17,10 +17,11 @@ SimonAgent 基于模型原生工具调用协议自主构建，完整实现模型
 | 记忆提交边界 | 长期记忆、用户画像、情景记忆统一提交；失败时保留完整对话并尽力恢复旧文件 |
 | 声明式工具系统 | 工具元数据、JSON Schema、处理函数集中声明，注册即暴露给模型 |
 | 并发工具执行 | 单轮多个 `tool_use` 由线程池并行执行，结果按原顺序回填 |
+| 可组合的工具链 | 固定的多步流程声明为工具链，模型一次调用跑完，省去中间的模型往返 |
 | 按需加载 Skill | 启动时只展示技能摘要，需要时才把完整工作流注入模型上下文 |
 | 可观测且默认脱敏 | 工具调用进入内存环形缓冲和 JSONL 日志，常见敏感字段自动隐藏 |
 | 面向本地使用的安全边界 | 无任意命令执行；网页访问限制公网地址；项目读取主动排除密钥和记忆数据 |
-| 可离线验证 | 81 项单元测试覆盖循环、上下文、记忆、会话、工具协议和主要安全分支 |
+| 可离线验证 | 99 项单元测试覆盖循环、上下文、记忆、会话、工具协议和主要安全分支 |
 
 ## 技术定位与当前边界
 
@@ -81,6 +82,7 @@ SimonAgent/
 │   └── exceptions.py              # 核心异常体系
 ├── tools/
 │   ├── base.py                    # 不可变工具定义
+│   ├── chain.py                   # 工具链声明与顺序执行
 │   ├── parallel_executor.py       # 线程池并行执行多个工具调用
 │   ├── registry.py                # 声明、参数校验、执行与 Trace
 │   ├── trace.py                   # 内存环形缓冲 + JSONL 日志
@@ -115,6 +117,7 @@ SimonAgent/
 | `fetch_webpage` | 读取候选网页正文 | 仅公网 HTTP(S) 80/443；限制重定向、内容类型和 1 MB 响应体 |
 | `search_workspace` | 在项目中定位符号与文本 | 只读允许的文本类型，排除配置、记忆、会话和日志 |
 | `read_workspace_file` | 按行阅读已定位文件 | 仅项目内相对路径，拒绝路径穿越、软链接和超大文件 |
+| `run_chain` | 一次调用执行预定义的工具链 | 只能执行已在 `tools/chain.py` 声明的固定流程 |
 
 两组工具可以自然组成研究链路：
 
@@ -123,7 +126,7 @@ web_search → fetch_webpage
 search_workspace → read_workspace_file
 ```
 
-调用顺序并未硬编码；模型根据工具描述和当前问题自主决定是否继续。
+默认情况下调用顺序并未硬编码，模型根据工具描述和当前问题自主决定是否继续。对于**步骤固定**、无需模型中途决策的流程，可以在 `tools/chain.py` 中声明为工具链，模型改用 `run_chain` 一次调用跑完，省去中间的模型往返（代价是顺序写死，只能做固定流程）。
 
 ## 内置 Skills
 
@@ -266,6 +269,25 @@ python -m SimonAgent.agent
 
 注册表会统一完成参数检查、异常转译和 Trace，无需为每个工具重复编写包装类。
 
+### 增加一个 ToolChain
+
+在 `tools/chain.py` 的 `REGISTERED_CHAINS` 中追加一条声明即可，步骤引用现有工具，无需写新代码：
+
+```python
+ToolChain(
+    name="my_chain",
+    description="说明这条链把哪几步固定流程打包在一起",
+    steps=(
+        ChainStep(tool_name="web_search", input_template={"query": "{input}"}),
+        ChainStep(tool_name="calculator", input_template={"expression": "{step_1_result}"}),
+    ),
+)
+```
+
+模板中的字符串值支持 `{变量}` 替换：`{input}` 是调用方传入的初始输入，`{output_key}` 是前面步骤的结果（未指定 `output_key` 的步骤会自动命名为 `step_N_result`）。任一步返回 `Error:` 时整条链立即中止。
+
+注意：本项目工具入参均为 dict，而工具的输出是自然语言文本，因此**上一步的整段结果通常无法直接作为下一步的参数**（例如搜索结果里虽然有链接，但需要先提取才能交给 `fetch_webpage`）。当前版本只支持整值替换，需要“搜索 → 读正文”这类链时，应先扩展模板的取值能力。
+
 ### 增加一个 Skill
 
 在 `Skill/<skill-name>/SKILL.md` 中写入：
@@ -301,7 +323,7 @@ AGENT_SOUL_FILE=SOUL_custom.md
 python -m unittest discover -s SimonAgent/tests -t .
 ```
 
-当前共 81 项，主要覆盖：
+当前共 99 项，主要覆盖：
 
 - Agent 直接回复、工具调用、工具配对和步数上限；
 - 上下文轮次、消息数、近似 Token、压缩边界和回滚；
@@ -310,6 +332,7 @@ python -m unittest discover -s SimonAgent/tests -t .
 - 工具 Schema、参数类型、未知参数和导入循环；
 - 计算器白名单、网页访问限制、项目文件边界；
 - 工具并行执行的顺序保持、错误降级和异步封装；
+- 工具链的声明校验、模板渲染、上下文传递和失败中止；
 - Trace 环形缓冲、持久化和敏感字段脱敏。
 
 ## 安全与能力边界
@@ -328,6 +351,7 @@ python -m unittest discover -s SimonAgent/tests -t .
 - 增加真正的 RAG 检索工具，并用召回评测验证效果；
 - 将 Session 与 Memory 替换为数据库或 Redis 存储；
 - 为并发工具调度增加超时预算和取消机制；
+- 扩展工具链模板的取值能力与条件分支，覆盖跨格式的多步流程；
 - 引入结构化日志、评测集和持续集成。
 
 SimonAgent 以可审计、低耦合和明确运行边界为设计原则，在有限规模内形成了具备工具编排、状态治理、持久化与可观测能力的 Agent 核心实现。

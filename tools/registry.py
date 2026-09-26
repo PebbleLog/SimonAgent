@@ -91,6 +91,15 @@ def _read_workspace_file(tool_input: dict[str, Any]) -> str:
     )
 
 
+def _run_chain(tool_input: dict[str, Any]) -> str:
+    # 运行时加载工具链模块，避免模块初始化阶段产生 registry ↔ chain 循环导入。
+    from .chain import execute_chain
+
+    chain_name = tool_input["chain_name"]
+    print(f"[工具链]: {chain_name}")
+    return execute_chain(chain_name, tool_input["input"])
+
+
 # 声明式工具表：新增工具只需增加一个 BaseTool，无需再编写包装子类。
 REGISTERED_TOOLS: tuple[BaseTool, ...] = (
     BaseTool(
@@ -145,6 +154,15 @@ REGISTERED_TOOLS: tuple[BaseTool, ...] = (
             "max_lines": _integer("最多读取行数，默认 120", 1, 200),
         }, "path"),
         handler=_read_workspace_file,
+    ),
+    BaseTool(
+        name="run_chain",
+        description="按预定义工具链顺序串联执行多个工具，适合固定的多步组合工作流",
+        input_schema=_schema({
+            "chain_name": _string("要执行的工具链名称，如 dual_web_search", max_length=100),
+            "input": _string("传递给工具链第一步的输入文本", max_length=500),
+        }, "chain_name", "input"),
+        handler=_run_chain,
     ),
 )
 

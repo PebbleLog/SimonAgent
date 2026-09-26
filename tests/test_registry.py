@@ -88,7 +88,7 @@ class TestToolContracts(unittest.TestCase):
                 sys.executable,
                 "-c",
                 "from SimonAgent.tools import TOOLS, execute_tool; "
-                "assert len(TOOLS) == 6; assert callable(execute_tool)",
+                "assert len(TOOLS) == 7; assert callable(execute_tool)",
             ],
             cwd=project_parent,
             capture_output=True,

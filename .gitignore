@@ -29,3 +29,6 @@ templates/SOUL_*.md
 
 # Claude Code 本地配置（本机权限设置，不入库）
 .claude/
+
+# 本地学习笔记（不入库）
+MCP_TUTORIAL.md

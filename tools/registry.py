@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from types import MappingProxyType
 from typing import Any
 
@@ -172,6 +173,41 @@ if len(_tool_names) != len(set(_tool_names)):
 
 _TOOLS_BY_NAME = MappingProxyType({tool.name: tool for tool in REGISTERED_TOOLS})
 TOOLS = [tool.to_schema() for tool in REGISTERED_TOOLS]
+
+_DYNAMIC_TOOLS: dict[str, BaseTool] = {}
+
+
+def _all_tools() -> tuple[BaseTool, ...]:
+    return (*REGISTERED_TOOLS, *_DYNAMIC_TOOLS.values())
+
+
+def _refresh_tools() -> None:
+    """把静态工具和运行时工具合并，并原位更新对外的 TOOLS。"""
+    global _TOOLS_BY_NAME
+    tools = _all_tools()
+    _TOOLS_BY_NAME = MappingProxyType({tool.name: tool for tool in tools})
+    TOOLS[:] = [tool.to_schema() for tool in tools]
+
+
+def register_tools(tools: Iterable[BaseTool]) -> None:
+    """注册运行时工具（例如 MCP 工具）；同名工具会被拒绝。"""
+    pending: dict[str, BaseTool] = {}
+    existing = {tool.name for tool in _all_tools()}
+    for tool in tools:
+        if not isinstance(tool, BaseTool):
+            raise TypeError("register_tools 只接受 BaseTool")
+        if tool.name in existing or tool.name in pending:
+            raise ValueError(f"工具名称重复: {tool.name}")
+        pending[tool.name] = tool
+    _DYNAMIC_TOOLS.update(pending)
+    _refresh_tools()
+
+
+def clear_dynamic_tools() -> None:
+    """清空运行时注册的工具（测试或热重载使用）。"""
+    _DYNAMIC_TOOLS.clear()
+    _refresh_tools()
+
 
 _JSON_TYPES = {
     "string": str,

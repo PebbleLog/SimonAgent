@@ -21,7 +21,8 @@ SimonAgent 基于模型原生工具调用协议自主构建，完整实现模型
 | 按需加载 Skill | 启动时只展示技能摘要，需要时才把完整工作流注入模型上下文 |
 | 可观测且默认脱敏 | 工具调用进入内存环形缓冲和 JSONL 日志，常见敏感字段自动隐藏 |
 | 面向本地使用的安全边界 | 无任意命令执行；网页访问限制公网地址；项目读取主动排除密钥和记忆数据 |
-| 可离线验证 | 99 项单元测试覆盖循环、上下文、记忆、会话、工具协议和主要安全分支 |
+| MCP 工具接入 | 启动时通过 stdio 连接标准 MCP Server，把远程工具动态注册进现有注册表 |
+| 可离线验证 | 107 项单元测试覆盖循环、上下文、记忆、会话、工具协议、MCP 适配和主要安全分支 |
 
 ## 技术定位与当前边界
 
@@ -30,6 +31,7 @@ SimonAgent 是围绕模型原生工具调用协议构建的本地 Agent Runtime�
 - 不依赖上层 Agent 编排框架，核心循环、上下文管理和工具调度均由项目自主实现；
 - 支持 Anthropic SDK 及兼容该协议的模型端点；
 - 具备工具、Skill、记忆、会话和上下文压缩；
+- 通过 MCP Client 接入外部 MCP Server，运行时把远程工具注册进同一套工具循环；
 - 当前项目检索属于受限的字面量源码搜索，尚未引入 Embedding、向量召回与重排链路；
 - 当前运行模型面向单用户本地场景，会话文件相互隔离，长期记忆与用户画像由实例共享。
 
@@ -85,12 +87,16 @@ SimonAgent/
 │   ├── chain.py                   # 工具链声明与顺序执行
 │   ├── parallel_executor.py       # 线程池并行执行多个工具调用
 │   ├── registry.py                # 声明、参数校验、执行与 Trace
+│   ├── mcp_client.py              # MCP Client 适配器（异步→同步桥接）
 │   ├── trace.py                   # 内存环形缓冲 + JSONL 日志
 │   └── builtin/
 │       ├── calculator.py          # AST 白名单计算器
 │       ├── search.py              # Tavily 网络搜索
 │       ├── webpage.py             # 公开网页正文提取
 │       └── workspace.py           # 安全的项目检索与文件读取
+├── mcp_lab/
+│   ├── __init__.py
+│   └── server.py                  # MCP Server（stdio，暴露项目工具）
 ├── Skill/                         # 可按需加载的工作流说明
 ├── templates/
 │   ├── SOUL.md                    # 默认人格
@@ -127,6 +133,17 @@ search_workspace → read_workspace_file
 ```
 
 默认情况下调用顺序并未硬编码，模型根据工具描述和当前问题自主决定是否继续。对于**步骤固定**、无需模型中途决策的流程，可以在 `tools/chain.py` 中声明为工具链，模型改用 `run_chain` 一次调用跑完，省去中间的模型往返（代价是顺序写死，只能做固定流程）。
+
+### MCP 工具（运行时注册）
+
+启动时 SimonAgent 会连接 `mcp_lab/server.py`，并把它的工具以 `mcp_` 前缀注册进同一张工具表：
+
+| 工具 | 来源 |
+|---|---|
+| `mcp_calculator` | `mcp_lab/server.py` 的 `calculator` |
+| `mcp_read_project_file` | `mcp_lab/server.py` 的 `read_project_file` |
+
+连接失败时不会注册这些工具，Agent 继续使用上面的 7 个原生工具。
 
 ## 内置 Skills
 
@@ -230,6 +247,8 @@ TAVILY_API_KEY=你的Tavily密钥
 python -m SimonAgent.agent
 ```
 
+启动时会尝试连接本地 MCP Server。成功时打印 `[MCP 已连接]: 注册 2 个工具`；连接失败会打印提示并继续使用原生工具。
+
 ### 4. REPL 命令
 
 ```text
@@ -256,6 +275,13 @@ python -m SimonAgent.agent
 | `AGENT_MAX_STEPS` | `8` | 单轮最大模型判断次数 |
 | `AGENT_MAX_OUTPUT_TOKENS` | `1000` | 单次模型输出上限 |
 | `AGENT_SOUL_FILE` | `SOUL.md` | `templates/` 下的人格文件名 |
+| `AGENT_MCP_ENABLED` | `true` | 是否在启动时连接 MCP Server |
+| `AGENT_MCP_SERVER_COMMAND` | 当前 Python | MCP Server 启动命令，留空使用当前解释器 |
+| `AGENT_MCP_SERVER_ARGS` | `-m mcp_lab.server` | 启动参数；复杂参数可用 JSON 数组 |
+| `AGENT_MCP_TIMEOUT` | `30` | 单次 MCP 工具调用超时（秒） |
+| `AGENT_MCP_TOOL_PREFIX` | `mcp_` | 注册到模型时的工具名前缀 |
+| `AGENT_MCP_CWD` | 包根目录 | MCP Server 工作目录 |
+| `AGENT_MCP_ENV` | 空 | 传给 Server 的环境变量，JSON object |
 
 所有数值配置会在启动时统一校验，非整数或非正数会直接给出明确的配置错误。
 
@@ -315,6 +341,38 @@ AGENT_SOUL_FILE=SOUL_custom.md
 
 自定义人格文件默认被 `.gitignore` 排除，避免私人设定意外提交。
 
+### MCP 集成
+
+SimonAgent 启动时会作为 **MCP Client** 连接 `mcp_lab/server.py`：
+
+1. 启动本地 MCP Server（stdio）；
+2. 发送 `initialize` 和 `tools/list`；
+3. 把远程工具以 `mcp_` 前缀注册进 `tools/registry.py`；
+4. 模型像调用原生工具一样调用它们，`core/loop.py` 不需要感知 MCP；
+5. 连接失败时自动降级为 7 个原生工具。
+
+```text
+SimonAgent (MCP Client)
+  └── stdio ── mcp_lab/server.py (MCP Server)
+        ├── calculator          → mcp_calculator
+        └── read_project_file   → mcp_read_project_file
+```
+
+工具命名示例：
+
+| 模型看到的工具 | 实际执行位置 |
+|---|---|
+| `mcp_calculator` | `mcp_lab/server.py` 的 `calculator` |
+| `mcp_read_project_file` | `mcp_lab/server.py` 的 `read_project_file` |
+
+配置项见下方「配置参考」中的 `AGENT_MCP_*`。不需要 MCP 时设置：
+
+```dotenv
+AGENT_MCP_ENABLED=false
+```
+
+也可以把 `AGENT_MCP_SERVER_COMMAND` / `AGENT_MCP_SERVER_ARGS` 指向其他 stdio MCP Server，把它的工具接入 SimonAgent。
+
 ## 测试
 
 完整测试不需要真实模型或网络：
@@ -323,7 +381,7 @@ AGENT_SOUL_FILE=SOUL_custom.md
 python -m unittest discover -s SimonAgent/tests -t .
 ```
 
-当前共 99 项，主要覆盖：
+当前共 107 项，主要覆盖：
 
 - Agent 直接回复、工具调用、工具配对和步数上限；
 - 上下文轮次、消息数、近似 Token、压缩边界和回滚；
@@ -333,6 +391,7 @@ python -m unittest discover -s SimonAgent/tests -t .
 - 计算器白名单、网页访问限制、项目文件边界；
 - 工具并行执行的顺序保持、错误降级和异步封装；
 - 工具链的声明校验、模板渲染、上下文传递和失败中止；
+- MCP 工具名清洗、Schema 规范化、结果转换、动态注册和真实 Server 调用；
 - Trace 环形缓冲、持久化和敏感字段脱敏。
 
 ## 安全与能力边界

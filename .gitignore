@@ -3,6 +3,7 @@
 
 # Python 运行产物
 __pycache__/
+.venv/
 *.py[cod]
 .pytest_cache/
 .mypy_cache/
